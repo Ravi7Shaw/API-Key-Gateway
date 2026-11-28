@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.key
+.env
+
+# Secrets and generated state: never commit these
+api_key.txt
+*.key
+*.rdb
+demo/out/
+deploy/*/.env
+Terraform/terraform.tfvars
+Terraform/.terraform/
+Terraform/*.tfstate
+Terraform/*.tfstate.*
+mentor/*

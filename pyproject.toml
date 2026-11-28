@@ -1,0 +1,59 @@
+[project]
+name = "quotes-api"
+version = "0.2.0"
+description = "Access control for a read-only quotes API: keys, rate limits, monthly quotas, metering, abuse protection."
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "fastapi==0.165.0",
+    "uvicorn==0.54.0",
+    "sqlalchemy[asyncio]==2.1.9",
+    "alembic==1.20.1",
+    "psycopg[binary]==3.3.9",
+    "redis==8.2.0",
+    "typer==0.29.2",
+    "httpx==0.28.1",
+    "websockets==17.4",
+    "faker==40.63.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+]
+
+[project.scripts]
+quotesctl = "quotes_api.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+# Rule selection only: no ignore lists and no per-file exemptions (design D-29).
+# Not selected: pylint complexity and magic-number rules (PLR0912, PLR0913, PLR0915, PLR0917, PLR2004).
+# They flag HTTP status codes in tests and argument lists in the console API, and adding named
+# constants for every status code would add noise, not safety. Recorded in the README.
+select = ["E", "F", "W", "I", "B", "UP", "N", "RUF", "ASYNC", "PLC", "PLE", "PLW"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["src", "tests", "migrations"]
+
+[tool.setuptools.package-data]
+quotes_api = ["*.lua", "static/*"]
+
+[tool.pytest.ini_options]
+# Tests find the package and the shared test helpers without needing `pip install -e .` first.
+pythonpath = ["src", "tests"]
+asyncio_default_fixture_loop_scope = "function"

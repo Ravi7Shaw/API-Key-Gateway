@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -101,6 +103,23 @@ def serve(host: str = "127.0.0.1", port: int = 8000, workers: int = 1) -> None:
         ws_ping_interval=20,
         ws_ping_timeout=20,
     )
+
+
+@app.command("wait-tcp")
+def wait_tcp(
+    host: str, port: int, timeout: int = typer.Option(120, "--timeout", help="seconds to wait")
+) -> None:
+    """Wait until a TCP port accepts connections. Used before migrations on a separate database node."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=3):
+                typer.echo(f"{host}:{port} is accepting connections")
+                return
+        except OSError:
+            time.sleep(2)
+    typer.echo(f"{host}:{port} did not accept connections within {timeout} seconds", err=True)
+    raise typer.Exit(code=1)
 
 
 @app.command()

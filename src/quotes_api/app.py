@@ -12,7 +12,8 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from importlib import resources
 from time import perf_counter
 from typing import Any
 
@@ -21,7 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from quotes_api import redis_keys
@@ -43,8 +44,9 @@ from quotes_api.catalog import default_instrument, find_instrument, quote_for
 from quotes_api.config import Settings, load_settings
 from quotes_api.db import SessionProvider, database_url, make_engine
 from quotes_api.errors import ApiError, not_found, unavailable
+from quotes_api.fake_data import seed_demo_customers
 from quotes_api.keys import ParsedKey, digest, parse_key
-from quotes_api.models import AbuseEvent, ApiKey, PlanVersion
+from quotes_api.models import AbuseEvent, ApiKey, Organization, PlanVersion, UsageEvent
 from quotes_api.secret_store import SecretManager, SigningPepper
 from quotes_api.service import (
     change_plan,
@@ -59,6 +61,7 @@ from quotes_api.service import (
     record_abuse,
     record_usage,
     referenced_pepper_count,
+    request_replacement,
     revoke_key,
     rotate_key,
     unblock_org,
@@ -75,6 +78,44 @@ IDEMPOTENCY_TTL_SECONDS = 86400
 IDEMPOTENCY_RUNNING_TTL_SECONDS = 60  # a crashed attempt must not block retries for a day
 TEST_CLOCK_HEADER = "x-quotes-test-now-ms"
 HEALTH_PATHS = ("/healthz", "/readyz")
+DASHBOARD_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def _static(name: str) -> str:
+    return resources.files("quotes_api").joinpath("static", name).read_text(encoding="utf-8")
+
+
+def _minutes_left(expires_at: datetime | None, now: datetime) -> float | None:
+    if expires_at is None:
+        return None
+    return round((expires_at - now).total_seconds() / 60, 1)
+
+
+def _key_view(key: ApiKey, now: datetime) -> dict[str, Any]:
+    return {
+        "key_id": key.key_id,
+        "label": key.label,
+        "state": key.state,
+        "last4": key.last4,
+        "managed": key.managed,
+        "created_at": _iso(key.created_at),
+        "expires_at": _iso(key.expires_at) if key.expires_at else None,
+        "minutes_remaining": _minutes_left(key.expires_at, now),
+        "retire_at": _iso(key.retire_at) if key.retire_at else None,
+        "replacement_pending": key.replacement_requested_at is not None and key.state == "retiring",
+    }
+
+
+SELF_ROTATIONS_PER_LINEAGE_PER_HOUR = 6  # design 9.1
 _BACKGROUND: set[asyncio.Task[Any]] = set()
 
 
@@ -116,6 +157,11 @@ class KeyCreate(BaseModel):
 
 class RevokeBody(BaseModel):
     scope: str = "lineage"
+
+
+class DeleteBody(BaseModel):
+    replace: bool = False
+    overlap_seconds: int = Field(default=900, ge=300, le=3600)
 
 
 def _state(request: Request) -> AppState:
@@ -329,6 +375,13 @@ async def _rejection(
     )
 
 
+def _notice_headers(adm: Admission | None) -> dict[str, str]:
+    """Tell the holder to replace its key. Its client does this itself, using the key it still has."""
+    if adm is not None and adm.value(10) == 1:
+        return {"X-Key-Notice": "replace-requested"}
+    return {}
+
+
 def _admission_headers(adm: Admission) -> dict[str, str]:
     rate = adm.value(7)
     burst = adm.value(8)
@@ -337,6 +390,7 @@ def _admission_headers(adm: Admission) -> dict[str, str]:
         "RateLimit-Limit": str(rate),
         "RateLimit-Remaining": str(adm.value(0) // 1000),
         "RateLimit-Reset": str(reset_s),
+        **_notice_headers(adm),
     }
 
 
@@ -374,11 +428,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             secrets=secret_manager,
         )
         secrets_task = asyncio.create_task(secret_manager.run())
+
+        async def seed_when_ready() -> None:
+            await secret_manager.ready_event.wait()
+            try:
+                created = await seed_demo_customers(sessions, secret_manager.signing_pepper(), cfg.fake_rows)
+                log.info("demonstration customers created: %d", created)
+            except Exception:
+                log.exception("demonstration customers were not created")
+
+        seed_task = asyncio.create_task(seed_when_ready())
         try:
             yield
         finally:
+            seed_task.cancel()
             secrets_task.cancel()
-            await asyncio.gather(secrets_task, return_exceptions=True)
+            await asyncio.gather(seed_task, secrets_task, return_exceptions=True)
             await secret_manager.stop()
             await pusher.close()
             await redis.aclose()
@@ -545,8 +610,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         headers = {**_admission_headers(adm), "X-Request-Id": request_id, "Server-Timing": server_timing}
         return JSONResponse(body, headers=headers)
 
+    # ------------------------------------------------------------ usage
+
     @app.get("/v1/key/status")
-    async def key_status(request: Request) -> dict[str, Any]:
+    async def key_status(request: Request) -> JSONResponse:
         state = _state(request)
         parsed = _parse_api_key(request)
         adm, _ = await _admit(request, state, parsed, mode="verify", cost=0)
@@ -557,30 +624,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             row = await session.get(ApiKey, parsed.key_id)
             if row is None:
                 raise ApiError(401, "invalid_key", "The API key is not valid.")
-            return {
+            body = {
                 "key_id": row.key_id,
                 "org_id": row.org_id,
                 "state": row.state,
                 "expires_at": _iso(row.expires_at) if row.expires_at else None,
                 "retire_at": _iso(row.retire_at) if row.retire_at else None,
+                "replacement_requested": row.replacement_requested_at is not None,
             }
+        return JSONResponse(body, headers=_notice_headers(adm))
 
-    # ------------------------------------------------------------ usage
-
-    async def _usage_scope(request: Request, state: AppState, org_param: str | None) -> str:
+    async def _usage_scope(
+        request: Request, state: AppState, org_param: str | None
+    ) -> tuple[str, Admission | None]:
         if request.headers.get("x-admin-token") is not None:
             _require_admin(request, state)
             if not org_param:
                 raise ApiError(
                     422, "org_id_required", "Admin requests must name the organisation with org_id."
                 )
-            return org_param
+            return org_param, None
         parsed = _parse_api_key(request)
         adm, _ = await _admit(request, state, parsed, mode="verify", cost=0)
         auth = _auth_error(adm)
         if auth is not None:
             raise auth
-        return await _org_of_key(state, parsed.key_id)
+        return await _org_of_key(state, parsed.key_id), adm
 
     @app.get("/usage")
     async def usage(
@@ -589,9 +658,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         to: str | None = None,
         granularity: str = "day",
         org_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> JSONResponse:
         state = _state(request)
-        scope_org = await _usage_scope(request, state, org_id)
+        scope_org, scope_adm = await _usage_scope(request, state, org_id)
         period = period_of(utcnow())
         period_start, period_end = period_bounds(period)
         start = _parse_time(from_) if from_ else period_start
@@ -603,7 +672,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise not_found("The plan")
             used, amount = await period_usage(session, scope_org, period)
             report = await usage_report(session, scope_org, start=start, end=end, granularity=granularity)
-        return {
+        body = {
             "org_id": scope_org,
             "plan": {
                 "name": version.plan_name,
@@ -622,6 +691,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "window": report,
             "as_of": _iso(utcnow()),
         }
+        return JSONResponse(body, headers=_notice_headers(scope_adm))
 
     @app.post("/v1/usage/stream-ticket")
     async def stream_ticket(request: Request, org_id: str | None = None) -> dict[str, Any]:
@@ -852,5 +922,217 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 session, state.redis, key_id=key_id, scope=scope, actor=actor, request_id=_request_id(request)
             )
         return {"revoked": revoked, "scope": scope}
+
+    @app.post("/v1/keys/rotate", status_code=201)
+    async def self_rotate(request: Request) -> dict[str, Any]:
+        """A key holder replaces its own active key. The old key keeps working through its overlap."""
+        state = _state(request)
+        parsed = _parse_api_key(request)
+        adm, _ = await _admit(request, state, parsed, mode="verify", cost=0)
+        auth = _auth_error(adm)
+        if auth is not None:
+            raise auth
+        signing = state.secrets.signing_pepper()
+        request_id = _request_id(request)
+        async with state.sessions() as session:
+            current = await session.get(ApiKey, parsed.key_id)
+            if current is None:
+                raise ApiError(401, "invalid_key", "The API key is not valid.")
+            replacing = current.state == "retiring" and current.replacement_requested_at is not None
+            if current.state != "active" and not replacing:
+                raise ApiError(409, "key_not_active", "Only an active key can be rotated.")
+            since = utcnow() - timedelta(hours=1)
+            recent = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(
+                    ApiKey.lineage_id == current.lineage_id,
+                    ApiKey.parent_key_id.is_not(None),
+                    ApiKey.created_at >= since,
+                )
+            )
+            if int(recent or 0) >= SELF_ROTATIONS_PER_LINEAGE_PER_HOUR:
+                raise ApiError(
+                    429,
+                    "rotation_rate_limited",
+                    "This key has been rotated too often this hour.",
+                    headers={"Retry-After": "600"},
+                    body={"retry_after_seconds": 600},
+                )
+            issued = await rotate_key(
+                session,
+                state.redis,
+                signing,
+                key_id=parsed.key_id,
+                actor=f"key:{parsed.key_id}",
+                request_id=request_id,
+                overlap_seconds=state.settings.key_overlap_seconds,
+            )
+        return {
+            "key_id": issued.row.key_id,
+            "api_key": issued.secret.raw,
+            "replaces": parsed.key_id,
+            "expires_at": _iso(issued.row.expires_at) if issued.row.expires_at else None,
+            "old_key_retires_at": _iso(utcnow() + timedelta(seconds=state.settings.key_overlap_seconds)),
+        }
+
+    # ------------------------------------------------------------ operator dashboard
+
+    @app.get("/admin/dashboard")
+    async def dashboard_page() -> Response:
+        return Response(
+            _static("dashboard.html"), media_type="text/html; charset=utf-8", headers=DASHBOARD_HEADERS
+        )
+
+    @app.get("/admin/dashboard/app.js")
+    async def dashboard_script() -> Response:
+        return Response(
+            _static("dashboard.js"), media_type="text/javascript; charset=utf-8", headers=DASHBOARD_HEADERS
+        )
+
+    @app.get("/admin/dashboard/summary")
+    async def dashboard_summary(request: Request) -> dict[str, Any]:
+        state = _state(request)
+        _require_admin(request, state)
+        now = utcnow()
+        period = period_of(now)
+        soon = now + timedelta(minutes=60)
+        async with state.sessions() as session:
+            organisations = await session.scalar(select(func.count()).select_from(Organization))
+            rows = await session.execute(select(ApiKey.state, func.count()).group_by(ApiKey.state))
+            by_state = {name: int(count) for name, count in rows.all()}
+            expiring = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(
+                    ApiKey.state.in_(["active", "retiring"]),
+                    ApiKey.expires_at.is_not(None),
+                    ApiKey.expires_at > now,
+                    ApiKey.expires_at <= soon,
+                )
+            )
+            replacing = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(ApiKey.state == "retiring", ApiKey.replacement_requested_at.is_not(None))
+            )
+            calls, amount = (
+                await session.execute(
+                    select(
+                        func.coalesce(func.sum(UsageEvent.cost), 0),
+                        func.coalesce(func.sum(UsageEvent.amount_paise), 0),
+                    ).where(UsageEvent.period == period, UsageEvent.status == "served")
+                )
+            ).one()
+        live = by_state.get("active", 0) + by_state.get("retiring", 0)
+        return {
+            "organisations": int(organisations or 0),
+            "keys_live": live,
+            "keys_active": by_state.get("active", 0),
+            "keys_retiring": by_state.get("retiring", 0),
+            "keys_revoked": by_state.get("revoked", 0),
+            "keys_replacing": int(replacing or 0),
+            "keys_expiring_within_hour": int(expiring or 0),
+            "calls_this_period": int(calls),
+            "amount_paise_this_period": int(amount),
+            "period": f"{period // 100:04d}-{period % 100:02d}",
+            "as_of": _iso(now),
+        }
+
+    @app.get("/admin/dashboard/customers")
+    async def dashboard_customers(
+        request: Request, limit: int = Query(default=200, ge=1, le=500)
+    ) -> dict[str, Any]:
+        state = _state(request)
+        _require_admin(request, state)
+        now = utcnow()
+        period = period_of(now)
+        async with state.sessions() as session:
+            orgs = list(
+                (
+                    await session.execute(
+                        select(Organization).order_by(Organization.created_at.desc()).limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            org_ids = [org.id for org in orgs]
+            keys = list(
+                (
+                    await session.execute(
+                        select(ApiKey).where(ApiKey.org_id.in_(org_ids)).order_by(ApiKey.created_at)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            versions = {
+                version.id: version
+                for version in (
+                    await session.execute(
+                        select(PlanVersion).where(PlanVersion.id.in_([org.plan_version_id for org in orgs]))
+                    )
+                ).scalars()
+            }
+            usage_rows = await session.execute(
+                select(UsageEvent.org_id, func.sum(UsageEvent.cost), func.sum(UsageEvent.amount_paise))
+                .where(
+                    UsageEvent.period == period, UsageEvent.status == "served", UsageEvent.org_id.in_(org_ids)
+                )
+                .group_by(UsageEvent.org_id)
+            )
+            usage = {org_id: (int(calls), int(amount)) for org_id, calls, amount in usage_rows.all()}
+        keys_by_org: dict[str, list[ApiKey]] = {}
+        for key in keys:
+            keys_by_org.setdefault(key.org_id, []).append(key)
+        customers: list[dict[str, Any]] = []
+        for org in orgs:
+            org_keys = keys_by_org.get(org.id, [])
+            calls, amount = usage.get(org.id, (0, 0))
+            version = versions.get(org.plan_version_id)
+            customers.append(
+                {
+                    "id": org.id,
+                    "name": org.name,
+                    "plan": version.plan_name if version else None,
+                    "created_at": _iso(org.created_at),
+                    "keys_total": len(org_keys),
+                    "keys_live": sum(1 for key in org_keys if key.state != "revoked"),
+                    "calls_this_period": calls,
+                    "amount_paise_this_period": amount,
+                    "keys": [_key_view(key, now) for key in org_keys],
+                }
+            )
+        return {"customers": customers, "as_of": _iso(now)}
+
+    @app.post("/admin/keys/{key_id}/delete")
+    async def admin_delete_key(request: Request, key_id: str, body: DeleteBody) -> dict[str, Any]:
+        """Delete a key. With replace, the key keeps working for the overlap while the holder's client creates
+        a new key itself. Without it, the key stops at once."""
+        state = _state(request)
+        actor = _require_admin(request, state)
+        request_id = _request_id(request)
+        async with state.sessions() as session:
+            if body.replace:
+                key = await request_replacement(
+                    session,
+                    state.redis,
+                    key_id=key_id,
+                    overlap_seconds=body.overlap_seconds,
+                    actor=actor,
+                    request_id=request_id,
+                )
+                return {
+                    "key_id": key_id,
+                    "action": "replacement_requested",
+                    "state": key.state,
+                    "old_key_retires_at": _iso(key.retire_at) if key.retire_at else None,
+                    "note": "The holder's client creates the replacement key the next time it calls the API.",
+                }
+            revoked = await revoke_key(
+                session, state.redis, key_id=key_id, scope="key", actor=actor, request_id=request_id
+            )
+        return {"key_id": key_id, "action": "revoked", "revoked": revoked}
 
     return app

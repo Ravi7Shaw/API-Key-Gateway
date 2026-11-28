@@ -1,0 +1,30 @@
+# Development services for running the server tests on this computer: PostgreSQL and Redis only.
+# The tests run from your Python environment and connect to localhost. Nothing here is for production.
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: quotes
+      POSTGRES_PASSWORD: quotes
+      POSTGRES_DB: quotes
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./deploy/dev/init:/docker-entrypoint-initdb.d:ro
+      - devpg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quotes -d quotes"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+volumes:
+  devpg: {}

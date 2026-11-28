@@ -1,0 +1,25 @@
+# Vault node. This runs the development Vault stub, not HashiCorp Vault. It is fine for a one-hour test.
+# Production needs real Vault (design section 5.5). The secret id comes from .env, written by deploy.sh.
+services:
+  vault-stub:
+    build: ../..
+    image: quotes-api:local
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - quotes_api.vault_stub
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8200"
+      - --role-id
+      - quotes-api
+      - --secret-id
+      - ${VAULT_SECRET_ID}
+      - --db-user
+      - quotes
+      - --db-password
+      - quotes
+    ports:
+      - "8200:8200"
