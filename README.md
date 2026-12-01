@@ -150,3 +150,8 @@ python3 client/quotes_cli.py admin delete-key KEY_ID --revoke                  #
 
 The website address comes from `QUOTES_WEBSITE_URL` or `mentor/website.json`. Nothing is asked
 interactively: a command either runs or prints what is missing.
+
+## HashiCorp Vault
+
+The service can use a real HashiCorp Vault. See `docs/HASHICORP_VAULT.md`. The default demo uses a development stub,
+on port 18200, so it does not clash with a Vault container on port 8200.

@@ -38,7 +38,7 @@ something that was not verified.
 
 ## Not built
 
-- RabbitMQ workers, the transactional outbox, hourly rollups and a reconciliation job.
+- Hourly rollups and a reconciliation job. Usage events can use RabbitMQ (opt-in, see docs/DESIGN_AMENDMENT_RABBITMQ.md); the transactional outbox is not built.
 - Ledger partitioning. One table will not hold the full design rate for long.
 - Individual operator identities. Every operator action is attributed to the label of the Vault entry used.
 - Scheduled plan changes (`effective: next_period`), the key freeze switch, and the probe step for rotation.
@@ -47,3 +47,20 @@ something that was not verified.
 - A customer console, email, invoicing and payments.
 - Terraform and AWS deployment.
 - Redis high availability and cluster support. The admission script assumes one Redis node.
+
+## RabbitMQ transport (opt-in)
+
+- The RabbitMQ tests need a running broker. They were written and type-checked, but not run in the environment
+  where they were written, because no broker could be installed there. Run them before relying on the
+  transport.
+- A confirmation lost after the broker stored an event refunds the call while the event is still billed.
+- Readiness does not check the broker yet.
+
+## HashiCorp Vault (opt-in)
+
+- The bootstrap script and the real-Vault test were written and linted, but not run against a real Vault. The
+  container was not reachable from the environment where the code was written. Run the test before relying on it.
+- The database roles grant the serving user `DELETE` on the other tables. The rule that it cannot update or
+  delete the usage ledger is enforced by a revoke on that table only.
+- Development mode loses its configuration on restart. Production needs a sealed, persistent Vault, not configured
+  by this script.

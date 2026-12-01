@@ -14,10 +14,12 @@ Usage:  python demo/start_demo.py          (press Ctrl+C to stop everything)
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -27,13 +29,21 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "demo" / "out"
-VAULT_PORT = 8200
+VAULT_PORT = 18200  # the stub. Port 8200 is left for a real HashiCorp Vault container.
+HASHICORP = os.environ.get("QUOTES_SECRETS", "stub") == "hashicorp"
+SETTINGS: dict[str, str] = {
+    "vault_addr": f"http://127.0.0.1:{VAULT_PORT}",
+    "role_id": "",
+    "secret_id": "",
+    "operator": "",
+}
 API_PORT = 8080
 PEPPER = secrets.token_urlsafe(32)
 PEPPER_NEXT = secrets.token_urlsafe(32)
 ROLE_ID = "quotes-api"
 SECRET_ID = "demo-" + secrets.token_urlsafe(12)
 OPERATOR_TOKEN = "qop_" + secrets.token_urlsafe(32)
+SETTINGS["operator"] = OPERATOR_TOKEN
 
 
 def env() -> dict[str, str]:
@@ -44,9 +54,9 @@ def env() -> dict[str, str]:
         "QUOTES_DB_HOST": "localhost",
         "QUOTES_DB_PORT": "5432",
         "QUOTES_DB_NAME": "quotes_demo",
-        "QUOTES_VAULT_ADDR": f"http://127.0.0.1:{VAULT_PORT}",
-        "VAULT_ROLE_ID": ROLE_ID,
-        "VAULT_SECRET_ID": SECRET_ID,
+        "QUOTES_VAULT_ADDR": SETTINGS["vault_addr"],
+        "VAULT_ROLE_ID": SETTINGS["role_id"] or ROLE_ID,
+        "VAULT_SECRET_ID": SETTINGS["secret_id"] or SECRET_ID,
         "PYTHONPATH": str(ROOT / "src"),
     }
 
@@ -106,6 +116,34 @@ def seed_vault(vault: str) -> None:
     ).raise_for_status()
 
 
+def load_hashicorp_settings() -> None:
+    """Read the AppRole login that scripts/vault_bootstrap.py wrote. Never prints the secret id."""
+    path = Path(os.environ.get("VAULT_ENV_FILE", str(ROOT / "demo" / "out" / "vault.env")))
+    if not path.exists():
+        raise SystemExit("No Vault login found. Run scripts/vault_bootstrap.py first.")
+    values = dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
+    SETTINGS["vault_addr"] = values["VAULT_ADDR"]
+    SETTINGS["role_id"] = values["VAULT_ROLE_ID"]
+    SETTINGS["secret_id"] = values["VAULT_SECRET_ID"]
+    # The operator credential the bootstrap created. Vault holds only its digest,
+    # so the demo must use this one, not a new one.
+    operator_file = Path(
+        os.environ.get("OPERATOR_TOKEN_FILE", str(ROOT / "demo" / "out" / "operator_token.txt"))
+    )
+    if not operator_file.exists():
+        raise SystemExit("No operator credential found. Run scripts/vault_bootstrap.py first.")
+    SETTINGS["operator"] = operator_file.read_text(encoding="utf-8").strip()
+
+
+def port_in_use(port: int) -> bool:
+    """True if something already answers on the port. A stale API would otherwise answer our checks."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
 def main() -> int:
     processes: list[subprocess.Popen[bytes]] = []
 
@@ -117,42 +155,61 @@ def main() -> int:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        raise SystemExit(0)
+
+    atexit.register(stop)  # also runs when a start-up step fails, so no API process is left behind
+    # A closed terminal or a kill sends a signal that skips normal exit.
+    # Turning it into an exit lets the cleanup above run.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda *_: sys.exit(0))
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
-    vault_proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "quotes_api.vault_stub",
-            "--port",
-            str(VAULT_PORT),
-            "--role-id",
-            ROLE_ID,
-            "--secret-id",
-            SECRET_ID,
-            "--db-user",
-            "quotes",
-            "--db-password",
-            "quotes",
-        ],
-        env=env(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        cwd=str(ROOT),
-    )
-    processes.append(vault_proc)
-    vault = f"http://127.0.0.1:{VAULT_PORT}"
-    wait_for_vault(vault)
-    seed_vault(vault)
-    print("Vault stub: secrets loaded.")
+    if HASHICORP:
+        load_hashicorp_settings()
+        vault = SETTINGS["vault_addr"]
+        print(f"Vault: HashiCorp Vault at {vault} (the stub is not started)")
+    else:
+        vault_proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "quotes_api.vault_stub",
+                "--port",
+                str(VAULT_PORT),
+                "--role-id",
+                ROLE_ID,
+                "--secret-id",
+                SECRET_ID,
+                "--db-user",
+                "quotes",
+                "--db-password",
+                "quotes",
+            ],
+            env=env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=str(ROOT),
+        )
+        processes.append(vault_proc)
+        vault = f"http://127.0.0.1:{VAULT_PORT}"
+        wait_for_vault(vault)
+        seed_vault(vault)
+        print("Vault stub: secrets loaded.")
 
     subprocess.run([sys.executable, "-m", "quotes_api.cli", "migrate"], env=env(), cwd=str(ROOT), check=True)
     subprocess.run([sys.executable, "-m", "quotes_api.cli", "seed"], env=env(), cwd=str(ROOT), check=True)
     print("Database: migrated and plans loaded.")
 
+    if port_in_use(API_PORT):
+        raise SystemExit(
+            f"Port {API_PORT} is already in use. The new API could not start, and the answer "
+            "would come from an old process. "
+            "old process.\nStop it first:  pkill -f 'quotes_api.app:create_app'  then run this again."
+        )
+    log_path = ROOT / "demo" / "out" / "api.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    api_log = log_path.open("a", encoding="utf-8")
     api = subprocess.Popen(
         [
             sys.executable,
@@ -163,19 +220,22 @@ def main() -> int:
             "--port",
             str(API_PORT),
             "--log-level",
-            "warning",
+            "info",
+            "--no-access-log",
         ],
         env=env(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=api_log,
+        stderr=subprocess.STDOUT,
         cwd=str(ROOT),
     )
     processes.append(api)
     base = f"http://127.0.0.1:{API_PORT}"
     wait_for(f"{base}/readyz")
     print(f"API: running on {base}")
+    print(f"API log (every request, with its status and time): {log_path}")
+    print(f"  follow it in another terminal with:  tail -f {log_path}")
 
-    admin = {"X-Admin-Token": OPERATOR_TOKEN}
+    admin = {"X-Admin-Token": SETTINGS["operator"]}
     org = httpx.post(f"{base}/admin/orgs", headers=admin, json={"name": "Demo Customer", "plan": "pro"})
     org.raise_for_status()
     org_id = org.json()["id"]
@@ -184,7 +244,7 @@ def main() -> int:
     api_key = issued.json()["api_key"]
 
     write_private(OUT / "api_key.txt", api_key)
-    write_private(OUT / "operator_token.txt", OPERATOR_TOKEN)
+    write_private(OUT / "operator_token.txt", SETTINGS["operator"])
     print()
     print(f"Demo customer created: {org_id} on the pro plan.")
     print(f"Customer key written to {OUT / 'api_key.txt'} (owner-only).")

@@ -7,6 +7,8 @@ x-app: &app
   environment: &app-env
     QUOTES_ENV: development
     REDIS_URL: redis://${DATA_HOST}:6379/0
+    QUOTES_USAGE_TRANSPORT: ${USAGE_TRANSPORT}
+    QUOTES_RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@${DATA_HOST}:5672/%2F
     QUOTES_DB_HOST: ${DATA_HOST}
     QUOTES_DB_PORT: "5432"
     QUOTES_DB_NAME: quotes
@@ -17,8 +19,15 @@ x-app: &app
     migrate:
       condition: service_completed_successfully
 
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   vault-seed:
+    logging: *logging
     build: ../..
     image: quotes-api:local
     command: ["python", "-m", "quotes_api.vault_seed"]
@@ -31,6 +40,7 @@ services:
       SEED_OPERATOR_DIGEST: ${SEED_OPERATOR_DIGEST}
 
   migrate:
+    logging: *logging
     build: ../..
     image: quotes-api:local
     environment: *app-env
@@ -43,18 +53,22 @@ services:
         condition: service_completed_successfully
 
   api1:
+    logging: *logging
     <<: *app
     environment: *app-env
 
   api2:
+    logging: *logging
     <<: *app
     environment: *app-env
 
   api3:
+    logging: *logging
     <<: *app
     environment: *app-env
 
   lb:
+    logging: *logging
     image: nginx:1.27-alpine
     restart: unless-stopped
     ports:

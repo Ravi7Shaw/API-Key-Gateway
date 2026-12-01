@@ -18,4 +18,9 @@ Terraform/terraform.tfvars
 Terraform/.terraform/
 Terraform/*.tfstate
 Terraform/*.tfstate.*
-mentor/*
+
+# Mentor handover letters contain credentials. Never commit them.
+handover/
+mentor/website.json
+mentor/
+docs/MENTOR_DEMO.md

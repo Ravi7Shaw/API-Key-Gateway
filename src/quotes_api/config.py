@@ -39,6 +39,12 @@ class Settings:
     usage_push_interval_seconds: float
     bench_baseline: bool
     fake_rows: int
+    cookie_secure: bool
+    log_level: str
+    log_file: str
+    usage_transport: str
+    dev_rotation_seconds: int
+    rabbitmq_url: str
 
     @property
     def test_clock_allowed(self) -> bool:
@@ -71,6 +77,16 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         promote_seconds=float(source.get("QUOTES_VAULT_PROMOTE_SECONDS", "900")),
         retirement_seconds=float(source.get("QUOTES_VAULT_RETIREMENT_SECONDS", "3600")),
     )
+    usage_transport = source.get("QUOTES_USAGE_TRANSPORT", "direct").lower()
+    if usage_transport not in ("direct", "rabbitmq"):
+        raise ConfigError("QUOTES_USAGE_TRANSPORT must be direct or rabbitmq")
+
+    dev_rotation_seconds = int(source.get("QUOTES_DEV_ROTATION_SECONDS", "0") or 0)
+    if dev_rotation_seconds and not (5 <= dev_rotation_seconds <= 300):
+        raise ConfigError("QUOTES_DEV_ROTATION_SECONDS must be between 5 and 300")
+    if dev_rotation_seconds and environment != "development":
+        raise ConfigError("QUOTES_DEV_ROTATION_SECONDS is for local development only")
+
     fake_default = "0" if environment == "production" else "100"
     fake_rows = int(source.get("QUOTES_FAKE_ROWS", fake_default))
     if fake_rows < 0:
@@ -90,4 +106,10 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         usage_push_interval_seconds=float(source.get("QUOTES_USAGE_PUSH_INTERVAL", "1.0")),
         bench_baseline=bench_baseline,
         fake_rows=fake_rows,
+        cookie_secure=environment == "production",
+        log_level=source.get("QUOTES_LOG_LEVEL", "INFO").upper(),
+        log_file=source.get("QUOTES_LOG_FILE", ""),
+        usage_transport=usage_transport,
+        dev_rotation_seconds=dev_rotation_seconds,
+        rabbitmq_url=source.get("QUOTES_RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672/%2F"),
     )

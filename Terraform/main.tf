@@ -58,7 +58,7 @@ resource "aws_security_group" "backend_edge" {
     from_port   = 8080
     to_port     = 8080
     protocol    = "tcp"
-    cidr_blocks = [var.my_ip_cidr]
+    cidr_blocks = concat([var.my_ip_cidr], var.extra_cidrs)
   }
 
   egress {

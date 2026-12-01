@@ -10,11 +10,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/quotes-test.pem}"
 SSH_USER="${SSH_USER:-ubuntu}"
-VAULT_SECRET_ID="${VAULT_SECRET_ID:-dev-secret-id-not-for-production}"
-SEED_PEPPER_1="${SEED_PEPPER_1:-dev-pepper-one-not-a-secret-do-not-deploy}"
-SEED_PEPPER_2="${SEED_PEPPER_2:-dev-pepper-two-not-a-secret-do-not-deploy}"
+: "${VAULT_SECRET_ID:?run ./deploy.sh first: it creates the cloud secrets}"
+: "${SEED_PEPPER_1:?run ./deploy.sh first: it creates the cloud secrets}"
+: "${SEED_PEPPER_2:?run ./deploy.sh first: it creates the cloud secrets}"
 # sha256 of "qop_dev-operator-not-for-production"
-SEED_OPERATOR_DIGEST="${SEED_OPERATOR_DIGEST:-2f7d946fa750980ab4067ebba5cb213e0d5741a7668eb626c568f6c0d261c3d6}"
+RABBITMQ_USER="${RABBITMQ_USER:-quotes}"
+: "${RABBITMQ_PASS:?run ./deploy.sh first: it creates the cloud secrets}"
+USAGE_TRANSPORT="${USAGE_TRANSPORT:-direct}"
+: "${SEED_OPERATOR_DIGEST:?run ./deploy.sh first: it creates the cloud secrets}"
 
 OUT="$(cd "$ROOT/Terraform" && terraform output -json nodes)"
 field() {
@@ -34,15 +37,42 @@ wait_for_ssh() {
   echo "Could not reach $host over SSH." >&2
   exit 1
 }
-run_on() { local host="$1"; shift; ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "$@"; }
+run_on() {
+  # SSH exits with 255 only when the connection itself fails, for example while a new machine is still booting.
+  # Those failures are retried. Any other failure is a real error and stops the deploy at once.
+  local host="$1"; shift
+  local attempt rc
+  for attempt in 1 2 3 4 5; do
+    rc=0
+    ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "$@" || rc=$?
+    if [ "$rc" -ne 255 ]; then return "$rc"; fi
+    echo "connection to $host dropped (attempt $attempt of 5); trying again in 15 seconds" >&2
+    sleep 15
+  done
+  echo "could not reach $host over SSH" >&2
+  return 255
+}
 sync_to() {
-  rsync -az --delete -e "ssh ${SSH_OPTS[*]}" --exclude-from "$ROOT/deploy/rsync-exclude.txt" \
-    "$ROOT/" "$SSH_USER@$1:quotes/"
+  # A new machine can drop a connection while it finishes booting, so retry before giving up.
+  for attempt in 1 2 3 4 5; do
+    if rsync -az --delete -e "ssh ${SSH_OPTS[*]}" --exclude-from "$ROOT/deploy/rsync-exclude.txt" \
+      "$ROOT/" "$SSH_USER@$1:quotes/"; then
+      return 0
+    fi
+    echo "copy to $1 was interrupted (attempt $attempt of 5); trying again in 15 seconds"
+    sleep 15
+  done
+  echo "could not copy the project to $1" >&2
+  exit 1
 }
 
 # Environment files are written before the copy, so each node receives its own addresses.
 umask 077
 printf 'VAULT_SECRET_ID=%s\n' "$VAULT_SECRET_ID" > "$ROOT/deploy/node-vault/.env"
+cat > "$ROOT/deploy/node-data/.env" <<ENV
+RABBITMQ_USER=$RABBITMQ_USER
+RABBITMQ_PASS=$RABBITMQ_PASS
+ENV
 cat > "$ROOT/deploy/node-backend/.env" <<ENV
 DATA_HOST=$DATA_PRIV
 VAULT_URL=http://$VAULT_PRIV:8200
@@ -50,6 +80,9 @@ VAULT_SECRET_ID=$VAULT_SECRET_ID
 SEED_PEPPER_1=$SEED_PEPPER_1
 SEED_PEPPER_2=$SEED_PEPPER_2
 SEED_OPERATOR_DIGEST=$SEED_OPERATOR_DIGEST
+RABBITMQ_USER=$RABBITMQ_USER
+RABBITMQ_PASS=$RABBITMQ_PASS
+USAGE_TRANSPORT=$USAGE_TRANSPORT
 ENV
 
 echo "1/4 waiting for the nodes to finish their first boot, then copying the project"

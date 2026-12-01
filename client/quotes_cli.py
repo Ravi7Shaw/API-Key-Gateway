@@ -33,9 +33,12 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -171,6 +174,23 @@ def run_dev(args: argparse.Namespace) -> int:
         print(f"remaining:   {usage['remaining']}")
         print(f"amount:      {usage['amount_paise']} paise ({paise_to_inr(usage['amount_paise'])})")
         return 0
+    if args.action == "watch":
+        client = QuotesClient.from_config(config_dir, auto_refresh=True)
+        deadline = time.monotonic() + args.duration if args.duration else None
+        previous = client.api_key
+        while True:
+            client.key_status()  # the server's notice makes the client renew the key by itself
+            current = client.api_key
+            key_id = current[3:].split(".", 1)[0]
+            stamp = datetime.now(UTC).strftime("%H:%M:%S")
+            if current != previous:
+                print(f"{stamp}  renewed: now using key {key_id}")
+            else:
+                print(f"{stamp}  key {key_id} is current")
+            previous = current
+            if deadline is not None and time.monotonic() >= deadline:
+                return 0
+            time.sleep(args.every)
     if args.action == "rotate":
         body = client.rotate_key()
         print(f"rotated. the new key is saved to {config_dir / 'config.json'}")
@@ -199,17 +219,27 @@ def run_admin(args: argparse.Namespace) -> int:
         print(f"amount this month:          {paise_to_inr(summary['amount_paise_this_period'])}")
         return 0
     if args.action == "customers":
-        listing = admin_request(base, credential, "GET", f"/admin/dashboard/customers?limit={args.limit}")
-        for customer in listing["customers"]:
+        shown: list[dict[str, Any]] = []
+        offset = 0
+        term = urllib.parse.quote(args.search)
+        while len(shown) < args.limit:
+            page = admin_request(
+                base, credential, "GET", f"/admin/dashboard/customers?limit=100&offset={offset}&search={term}"
+            )
+            shown.extend(page["customers"])
+            offset += 100
+            if not page["customers"] or offset >= page["total"]:
+                break
+        for customer in shown[: args.limit]:
             print(f"{customer['name']}  [{customer['id']}]")
             print(
                 f"    plan {customer['plan']}, keys {customer['keys_live']} live of "
-                f"{customer['keys_total']}, calls {customer['calls_this_period']}, "
-                f"{paise_to_inr(customer['amount_paise_this_period'])}"
+                f"{customer['keys_total']}, "
+                f"calls {customer['calls_this_period']}, {paise_to_inr(customer['amount_paise_this_period'])}"
             )
             for key in customer["keys"]:
                 print_key_line(key)
-        print(f"{len(listing['customers'])} customers shown")
+        print(f"{min(len(shown), args.limit)} customers shown")
         return 0
     if args.action == "create-key":
         body: dict[str, Any] = {"org_id": args.org_id, "label": args.label, "managed": args.ttl != "none"}
@@ -275,6 +305,9 @@ def build_parser() -> argparse.ArgumentParser:
     quote.add_argument("symbol", nargs="?", default=None)
     dev_actions.add_parser("usage", parents=[dev_common], help="calls, what is left, amount in paise")
     dev_actions.add_parser("rotate", parents=[dev_common], help="replace the key now")
+    watch = dev_actions.add_parser("watch", parents=[dev_common], help="check the key every few seconds")
+    watch.add_argument("--every", type=int, default=15, help="seconds between checks")
+    watch.add_argument("--for", dest="duration", type=int, default=0, help="stop after this many seconds")
 
     admin = modes.add_parser(
         "admin", parents=[admin_common], help="admin mode: operator credential and website"
@@ -285,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
         "customers", parents=[admin_common], help="customers and key expiry times"
     )
     customers.add_argument("--limit", type=int, default=200)
+    customers.add_argument("--search", default="", help="only customers whose name contains this text")
     create = admin_actions.add_parser(
         "create-key", parents=[admin_common], help="create a key for a customer"
     )

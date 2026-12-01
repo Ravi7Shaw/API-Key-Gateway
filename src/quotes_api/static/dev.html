@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quotes API · developer account</title>
+  <link rel="stylesheet" href="/admin/dashboard/app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><a href="/" class="plain">Quotes API</a> <span>developer account</span></div>
+    <div id="who" class="who" hidden>
+      <span id="who-email"></span>
+      <button id="signout" class="ghost" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <noscript><p class="boot error">This page needs JavaScript. Turn it on in your browser settings.</p></noscript>
+  <p id="boot" class="boot">Loading your account…</p>
+
+  <main>
+    <section id="auth" class="card signin" hidden>
+      <div class="tabs" role="tablist">
+        <button id="tab-signin" class="ghost" type="button" role="tab">Sign in</button>
+        <button id="tab-signup" class="ghost" type="button" role="tab">Create account</button>
+      </div>
+
+      <form id="signin-form" hidden>
+        <h1>Sign in</h1>
+        <label>Email <input id="si-email" type="email" autocomplete="username" required maxlength="254"></label>
+        <label>Password <input id="si-password" type="password" autocomplete="current-password" required maxlength="200"></label>
+        <button type="submit">Sign in</button>
+        <p class="error" id="si-error" role="alert"></p>
+      </form>
+
+      <form id="signup-form" hidden>
+        <h1>Create a developer account</h1>
+        <p class="muted">Your company gets its own organisation on the free plan. Only you and the people you give
+          access to will see its keys.</p>
+        <label>Company name <input id="su-company" required minlength="2" maxlength="200"></label>
+        <label>Email <input id="su-email" type="email" autocomplete="email" required maxlength="254"></label>
+        <label>Password (at least 12 characters) <input id="su-password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"></label>
+        <button type="submit">Create account</button>
+        <p class="error" id="su-error" role="alert"></p>
+      </form>
+    </section>
+
+    <section id="console" hidden>
+      <div class="card">
+        <h1 id="company"></h1>
+        <p class="muted" id="plan-line"></p>
+      </div>
+
+      <div id="cards" class="cards" aria-live="polite"></div>
+
+      <div id="reveal" class="card reveal" hidden>
+        <div class="reveal-head">
+          <strong>Your new key. It is shown once. Copy it now and keep it secret.</strong>
+          <button id="reveal-close" class="ghost" type="button">Hide</button>
+        </div>
+        <code id="reveal-key"></code>
+        <div class="reveal-meta">
+          <span id="reveal-expiry"></span>
+          <button id="reveal-copy" type="button">Copy key</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Create a key</h2>
+        <div class="form-row">
+          <label>Label <input id="new-label" maxlength="120" value="my-app"></label>
+          <label>Expires
+            <select id="new-ttl">
+              <option value="3600">in 60 minutes</option>
+              <option value="86400">in 1 day</option>
+              <option value="2592000">in 30 days</option>
+              <option value="">never</option>
+            </select>
+          </label>
+          <button id="create" type="button">Create key</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Your keys</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Label</th><th>State</th><th>Ends with</th><th>Expires</th><th></th></tr></thead>
+            <tbody id="keys"></tbody>
+          </table>
+        </div>
+        <p id="notice" class="notice" role="status"></p>
+      </div>
+    </section>
+  </main>
+  <script src="/dev/app.js"></script>
+</body>
+</html>

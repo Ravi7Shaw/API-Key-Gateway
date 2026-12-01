@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quotes API · prices you can call from your own code</title>
+  <link rel="stylesheet" href="/admin/dashboard/app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">Quotes API</div>
+    <nav class="who">
+      <a class="navlink" href="/dev#signin">Sign in</a>
+      <a class="navlink" href="/admin/dashboard">Operator dashboard</a>
+    </nav>
+  </header>
+
+  <main class="landing">
+    <section class="hero">
+      <h1>Read-only market quotes, one API key away</h1>
+      <p class="lead">
+        Quotes API gives your software current prices for listed instruments. You ask for a quote with
+        your API key and get the price back. Each call is counted and billed at 50 paise, and every plan
+        includes a monthly allowance.
+      </p>
+      <div class="actions">
+        <a class="button" href="/dev#signup">Create a developer account</a>
+        <a class="button ghost" href="/dev#signin">Sign in</a>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h2>For developers</h2>
+        <ul>
+          <li>Create an account and get your first key in a minute.</li>
+          <li>Choose a key that expires in 60 minutes, one day, 30 days, or never.</li>
+          <li>See your usage, what you have left this month, and what you owe in paise.</li>
+          <li>Revoke a key at once if it is exposed.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>For operators</h2>
+        <ul>
+          <li>See every customer, how many keys they hold, and when each key expires.</li>
+          <li>See this month's calls and amounts across all customers.</li>
+          <li>Create or delete keys. A replacement keeps the old key working for 15 minutes while the
+            customer's client creates the new key by itself.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>Plans</h2>
+        <ul>
+          <li><strong>Free:</strong> 5 calls a second, 10,000 calls a month.</li>
+          <li><strong>Pro:</strong> 50 calls a second, 1,000,000 calls a month.</li>
+          <li><strong>Scale:</strong> 250 calls a second, 50,000,000 calls a month.</li>
+          <li>Every call costs 50 paise, on every plan.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>How it stays safe</h2>
+        <ul>
+          <li>Keys are shown once. Only a keyed digest is stored, so a copy of the database holds no usable key.</li>
+          <li>A call above your rate or allowance is refused with the time you must wait.</li>
+          <li>Every request is logged, without any secret.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="card how">
+      <h2>How to start</h2>
+      <ol>
+        <li>Create a developer account with your company name, email and a password of at least 12 characters.</li>
+        <li>Create a key on your account page. Copy it and keep it secret.</li>
+        <li>Call <code>GET /v1/quote</code> with the header <code>Authorization: Bearer &lt;your key&gt;</code>.</li>
+      </ol>
+    </section>
+
+    <p class="fineprint">Prices shown in quotes are for demonstration. The service is a test system.</p>
+  </main>
+</body>
+</html>

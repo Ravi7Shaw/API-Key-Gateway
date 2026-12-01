@@ -36,3 +36,14 @@ variable "root_volume_gb" {
   type        = number
   default     = 8
 }
+
+variable "extra_cidrs" {
+  description = "Extra addresses allowed to open the website (port 8080) only, for example a mentor's address. SSH is never opened to these."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for c in var.extra_cidrs : can(cidrhost(c, 0))])
+    error_message = "Each extra address must be an IP address or a CIDR range, for example 203.0.113.5/32."
+  }
+}

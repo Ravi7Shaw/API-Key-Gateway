@@ -29,7 +29,7 @@ TEST_DB_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+psycopg://quotes:quotes@localhost:5432/quotes_test"
 )
 TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL", "redis://localhost:6379/1")
-VAULT_PORT = 8200
+VAULT_PORT = int(os.environ.get("QUOTES_TEST_STUB_VAULT_PORT", "18200"))
 VAULT_ADDR = f"http://127.0.0.1:{VAULT_PORT}"
 ADMIN_TOKEN = "test-admin-token"
 ADMIN_LABEL = "test-admin"

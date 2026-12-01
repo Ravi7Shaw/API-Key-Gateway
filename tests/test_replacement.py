@@ -106,7 +106,7 @@ def test_the_dashboard_lists_customers_with_key_counts_and_expiry(
     assert summary["keys_replacing"] >= 1
 
     listing = httpx.get(
-        cluster.url(1) + "/admin/dashboard/customers?limit=500", headers={"X-Admin-Token": ADMIN_TOKEN}
+        cluster.url(1) + "/admin/dashboard/customers?limit=100", headers={"X-Admin-Token": ADMIN_TOKEN}
     ).json()
     mine = next(c for c in listing["customers"] if c["id"] == org)
     assert mine["keys_total"] == 2 and mine["keys_live"] == 2

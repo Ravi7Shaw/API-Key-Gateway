@@ -1,78 +1,94 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Quotes API: operator dashboard</title>
-  <style>
-    :root { --navy: #1f3a5f; --grey: #5a6572; --line: #d6dde6; --bad: #8a1f3d; --ok: #2f6b4a; --warn: #9a6a1e; }
-    body { font-family: system-ui, Calibri, Arial, sans-serif; margin: 0; color: #222; background: #f5f7fa; }
-    header { background: var(--navy); color: #fff; padding: 14px 24px; display: flex; align-items: center; gap: 16px; }
-    header h1 { font-size: 18px; margin: 0; font-weight: 600; }
-    main { padding: 20px 24px 40px; }
-    .panel { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; margin-bottom: 16px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
-    .card { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 12px; }
-    .card .label { color: var(--grey); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
-    .card .value { font-size: 24px; font-weight: 600; color: var(--navy); margin-top: 4px; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { border-bottom: 1px solid var(--line); padding: 7px 8px; text-align: left; vertical-align: top; }
-    th { color: var(--grey); font-weight: 600; font-size: 12px; }
-    .state-active { color: var(--ok); font-weight: 600; }
-    .state-retiring { color: var(--warn); font-weight: 600; }
-    .state-revoked { color: var(--bad); font-weight: 600; }
-    button { font: inherit; border: 1px solid var(--navy); background: #fff; color: var(--navy); border-radius: 4px; padding: 4px 9px; cursor: pointer; }
-    button.danger { border-color: var(--bad); color: var(--bad); }
-    button:disabled { opacity: .5; cursor: default; }
-    input, select { font: inherit; padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px; }
-    .muted { color: var(--grey); }
-    #notice { white-space: pre-wrap; font-family: Consolas, monospace; font-size: 12px; }
-    .key-line { margin: 3px 0; }
-  </style>
+  <title>Quotes API · operator dashboard</title>
+  <link rel="stylesheet" href="/admin/dashboard/app.css">
 </head>
 <body>
-  <header>
-    <h1>Quotes API: operator dashboard</h1>
-    <span class="muted" style="color:#dfe6ee">Credential is kept in this tab only and is never stored.</span>
+  <header class="top">
+    <div class="brand">Quotes API <span>operator dashboard</span></div>
+    <div id="who" class="who" hidden>
+      <span id="who-email"></span>
+      <button id="signout" class="ghost" type="button">Sign out</button>
+    </div>
   </header>
+
+  <noscript><p class="boot error">The dashboard needs JavaScript. Turn it on in your browser settings.</p></noscript>
+  <p id="boot" class="boot">Loading the dashboard…</p>
+
   <main>
-    <div class="panel">
-      <label>Operator credential
-        <input id="cred" type="password" autocomplete="off" size="44" placeholder="qop_...">
-      </label>
-      <button id="load">Load</button>
-      <span id="status" class="muted"></span>
-    </div>
+    <section id="signin" class="card signin" hidden>
+      <h1>Sign in</h1>
+      <p class="muted">Use the operator email and password you were given. The session lasts 8 hours.</p>
+      <form id="signin-form" autocomplete="on">
+        <label>Email <input id="email" name="username" type="email" autocomplete="username" required maxlength="254"></label>
+        <label>Password <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200"></label>
+        <button id="signin-button" type="submit">Sign in</button>
+        <p id="signin-error" class="error" role="alert"></p>
+      </form>
+    </section>
 
-    <div class="cards" id="cards"></div>
+    <section id="console" hidden>
+      <div id="cards" class="cards" aria-live="polite"></div>
 
-    <div class="panel" style="margin-top:16px">
-      <strong>Create a key</strong>
-      <div style="margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; align-items:center">
-        <select id="new-org"></select>
-        <input id="new-label" placeholder="label" maxlength="120" size="18">
-        <select id="new-ttl">
-          <option value="3600">expires in 60 minutes</option>
-          <option value="86400">expires in 1 day</option>
-          <option value="2592000">expires in 30 days</option>
-          <option value="">does not expire</option>
-        </select>
-        <button id="create">Create key</button>
+      <div id="reveal" class="card reveal" hidden>
+        <div class="reveal-head">
+          <strong>New key. Shown once. Give it to the customer now.</strong>
+          <button id="reveal-close" class="ghost" type="button">Hide</button>
+        </div>
+        <code id="reveal-key"></code>
+        <div class="reveal-meta">
+          <span id="reveal-expiry"></span>
+          <button id="reveal-copy" type="button">Copy key</button>
+        </div>
       </div>
-      <div class="muted" style="margin-top:6px">The secret is shown once, in the box below. Copy it to the customer now.</div>
-    </div>
 
-    <div id="notice" class="panel" hidden></div>
+      <div class="card">
+        <div class="toolbar">
+          <input id="search" type="search" placeholder="Search customers by name" maxlength="80" aria-label="Search customers">
+          <span id="position" class="muted"></span>
+          <span class="spacer"></span>
+          <button id="prev" class="ghost" type="button">Previous</button>
+          <button id="next" class="ghost" type="button">Next</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Customer</th>
+                <th>Plan</th>
+                <th>Keys</th>
+                <th class="num">Calls this month</th>
+                <th class="num">Amount (INR)</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p id="notice" class="notice" role="status"></p>
+      </div>
 
-    <div class="panel">
-      <table>
-        <thead>
-          <tr><th>Customer</th><th>Plan</th><th>Keys (live / total)</th><th>Calls this month</th><th>Amount (INR)</th><th>Keys: label, state, expires</th></tr>
-        </thead>
-        <tbody id="customers"><tr><td colspan="6" class="muted">Enter the operator credential and press Load.</td></tr></tbody>
-      </table>
-    </div>
+      <div id="new-key" class="card" hidden>
+        <strong>New key for <span id="new-key-customer"></span></strong>
+        <div class="form-row">
+          <label>Label <input id="new-label" maxlength="120" value="dashboard"></label>
+          <label>Expires
+            <select id="new-ttl">
+              <option value="3600">in 60 minutes</option>
+              <option value="86400">in 1 day</option>
+              <option value="2592000">in 30 days</option>
+              <option value="">never</option>
+            </select>
+          </label>
+          <button id="new-key-create" type="button">Create key</button>
+          <button id="new-key-cancel" class="ghost" type="button">Cancel</button>
+        </div>
+      </div>
+    </section>
   </main>
-  <script src="app.js"></script>
+  <script src="/admin/dashboard/app.js"></script>
 </body>
 </html>

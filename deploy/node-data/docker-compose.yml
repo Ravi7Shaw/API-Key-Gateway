@@ -1,6 +1,13 @@
 # Data node: PostgreSQL and Redis. Reachable only from the other nodes (security group quotes-internal).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
+    logging: *logging
     image: postgres:15
     restart: unless-stopped
     environment:
@@ -13,6 +20,7 @@ services:
       - pgdata:/var/lib/postgresql/data
 
   redis:
+    logging: *logging
     image: redis:7
     restart: unless-stopped
     command: ["redis-server", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
@@ -21,6 +29,19 @@ services:
     volumes:
       - redisdata:/data
 
+  rabbitmq:
+    logging: *logging
+    image: rabbitmq:3-management
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    ports:
+      - "5672:5672"
+    volumes:
+      - rabbitdata:/var/lib/rabbitmq
+
 volumes:
   pgdata: {}
   redisdata: {}
+  rabbitdata: {}

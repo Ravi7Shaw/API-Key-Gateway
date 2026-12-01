@@ -1,7 +1,14 @@
 # Vault node. This runs the development Vault stub, not HashiCorp Vault. It is fine for a one-hour test.
 # Production needs real Vault (design section 5.5). The secret id comes from .env, written by deploy.sh.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   vault-stub:
+    logging: *logging
     build: ../..
     image: quotes-api:local
     restart: unless-stopped

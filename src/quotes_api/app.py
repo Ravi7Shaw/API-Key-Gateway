@@ -18,7 +18,7 @@ from time import perf_counter
 from typing import Any
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -43,12 +43,16 @@ from quotes_api.admission import (
 from quotes_api.catalog import default_instrument, find_instrument, quote_for
 from quotes_api.config import Settings, load_settings
 from quotes_api.db import SessionProvider, database_url, make_engine
+from quotes_api.dev_rotation import dev_rotation_tick
 from quotes_api.errors import ApiError, not_found, unavailable
 from quotes_api.fake_data import seed_demo_customers
 from quotes_api.keys import ParsedKey, digest, parse_key
-from quotes_api.models import AbuseEvent, ApiKey, Organization, PlanVersion, UsageEvent
+from quotes_api.models import AbuseEvent, ApiKey, Developer, Operator, Organization, PlanVersion, UsageEvent
+from quotes_api.observability import LOG, Metrics, configure_logging
+from quotes_api.passwords import MINIMUM_LENGTH, hash_password, verify_password
 from quotes_api.secret_store import SecretManager, SigningPepper
 from quotes_api.service import (
+    MAX_LIVE_KEYS_PER_ORG,
     change_plan,
     create_key,
     create_org,
@@ -71,6 +75,7 @@ from quotes_api.service import (
 )
 from quotes_api.stream import UsagePusher, publish_event
 from quotes_api.stream import router as stream_router
+from quotes_api.usage_queue import ServedCall, UsageQueue
 from quotes_api.vault import DbCredential
 
 log = logging.getLogger("quotes_api")
@@ -116,6 +121,15 @@ def _key_view(key: ApiKey, now: datetime) -> dict[str, Any]:
 
 
 SELF_ROTATIONS_PER_LINEAGE_PER_HOUR = 6  # design 9.1
+SESSION_COOKIE = "quotes_session"
+DEV_SESSION_COOKIE = "quotes_dev_session"
+ALLOWED_KEY_TTLS = (3600, 86400, 2592000, None)
+SESSION_SECONDS = 8 * 3600
+LOGIN_FAILURES_ALLOWED = 5
+LOGIN_LOCK_SECONDS = 900
+DASHBOARD_HEADER = "x-requested-with"
+DASHBOARD_HEADER_VALUE = "dashboard"
+DUMMY_PASSWORD_HASH = hash_password("not-a-real-password-just-timing")
 _BACKGROUND: set[asyncio.Task[Any]] = set()
 
 
@@ -134,6 +148,7 @@ class AppState:
     admission: AdmissionScript
     pusher: UsagePusher
     secrets: SecretManager
+    usage_queue: UsageQueue | None = None
 
 
 class OrgCreate(BaseModel):
@@ -157,6 +172,38 @@ class KeyCreate(BaseModel):
 
 class RevokeBody(BaseModel):
     scope: str = "lineage"
+
+
+class DeveloperSignup(BaseModel):
+    company: str = Field(min_length=2, max_length=200)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=MINIMUM_LENGTH, max_length=200)
+
+
+class DeveloperLogin(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class DeveloperKey(BaseModel):
+    label: str = Field(default="developer", min_length=1, max_length=120)
+    ttl_seconds: int | None = None
+
+
+class DeveloperCreate(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    org_id: str = Field(min_length=1, max_length=32)
+    password: str | None = Field(default=None, min_length=MINIMUM_LENGTH, max_length=200)
+
+
+class LoginBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class OperatorCreate(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str | None = Field(default=None, min_length=MINIMUM_LENGTH, max_length=200)
 
 
 class DeleteBody(BaseModel):
@@ -197,13 +244,55 @@ def _parse_api_key(request: Request) -> ParsedKey:
     return parsed
 
 
-def _require_admin(request: Request, state: AppState) -> str:
-    """Return the label of the operator entry that matched. The credential itself is never recorded."""
+def _session_key(token: str) -> str:
+    """Sessions are stored under a digest of the token, so the token itself is never kept."""
+    return f"op:session:{hashlib.sha256(token.encode('utf-8')).hexdigest()}"
+
+
+def _require_dashboard_header(request: Request) -> None:
+    """A browser cannot add this header to a request from another site without a preflight check.
+
+    So requiring it blocks forged requests.
+    """
+    if request.headers.get(DASHBOARD_HEADER) != DASHBOARD_HEADER_VALUE:
+        raise ApiError(403, "csrf_refused", "This request must come from the dashboard.")
+
+
+async def _require_admin(request: Request, state: AppState) -> str:
+    """Return who is acting: the matching operator entry, or the operator who is signed in.
+
+    The credential or session token itself is never recorded.
+    """
     supplied = request.headers.get("x-admin-token", "")
-    label = state.secrets.operator_label(supplied) if supplied else None
-    if label is None:
+    if supplied:
+        label = state.secrets.operator_label(supplied)
+        if label is None:
+            raise ApiError(
+                401, "invalid_admin_credential", "The admin credential is missing, wrong or expired."
+            )
+        return label
+    token = request.cookies.get(SESSION_COOKIE, "")
+    raw = await state.redis.get(_session_key(token)) if token else None
+    if raw is None:
         raise ApiError(401, "invalid_admin_credential", "The admin credential is missing, wrong or expired.")
-    return label
+    if request.method not in ("GET", "HEAD"):
+        _require_dashboard_header(request)
+    return f"operator:{_text(raw)}"
+
+
+def _dev_session_key(token: str) -> str:
+    return f"dev:session:{hashlib.sha256(token.encode('utf-8')).hexdigest()}"
+
+
+def _normalise_email(raw: str) -> str:
+    email = raw.strip().lower()
+    if "@" not in email or email.startswith("@") or email.endswith("@") or len(email) > 254:
+        raise ApiError(422, "invalid_email", "Enter an email address such as name@example.com.")
+    return email
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _test_clock(request: Request, state: AppState) -> int | None:
@@ -419,6 +508,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         secret_manager = SecretManager(cfg.vault, cfg.environment, install_database, retired)
         pusher = UsagePusher(redis, sessions, cfg.usage_push_interval_seconds)
+        usage_queue = UsageQueue(cfg.rabbitmq_url) if cfg.usage_transport == "rabbitmq" else None
         app.state.quotes = AppState(
             settings=cfg,
             sessions=sessions,
@@ -426,8 +516,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             admission=AdmissionScript(redis),
             pusher=pusher,
             secrets=secret_manager,
+            usage_queue=usage_queue,
         )
         secrets_task = asyncio.create_task(secret_manager.run())
+
+        async def consume_usage_when_ready() -> None:
+            if usage_queue is None:
+                return
+            await secret_manager.ready_event.wait()
+            await usage_queue.run(sessions, redis)
+
+        usage_task = asyncio.create_task(consume_usage_when_ready())
 
         async def seed_when_ready() -> None:
             await secret_manager.ready_event.wait()
@@ -438,10 +537,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 log.exception("demonstration customers were not created")
 
         seed_task = asyncio.create_task(seed_when_ready())
+
+        async def rotate_development_keys() -> None:
+            await secret_manager.ready_event.wait()
+            interval = cfg.dev_rotation_seconds
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    replaced, revoked = await dev_rotation_tick(sessions, redis, interval)
+                    if replaced or revoked:
+                        log.info(
+                            "development rotation: %d keys asked to replace, %d expired keys revoked",
+                            replaced,
+                            revoked,
+                        )
+                except Exception:
+                    log.exception("the development key rotation step failed")
+
+        rotator_task = asyncio.create_task(rotate_development_keys()) if cfg.dev_rotation_seconds else None
         try:
             yield
         finally:
+            if rotator_task is not None:
+                rotator_task.cancel()
             seed_task.cancel()
+            usage_task.cancel()
+            if usage_queue is not None:
+                await usage_queue.close()
             secrets_task.cancel()
             await asyncio.gather(seed_task, secrets_task, return_exceptions=True)
             await secret_manager.stop()
@@ -451,6 +573,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Quotes API access control", version="0.2.0", lifespan=lifespan)
     app.include_router(stream_router)
+    app.state.metrics = Metrics()
+    configure_logging(cfg.log_level, cfg.log_file or None)
+
+    @app.middleware("http")
+    async def record_request(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """One log line and one metric sample per request. Only route templates become labels, so the
+        label set stays small however many customers there are."""
+        started = perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            elapsed = perf_counter() - started
+            route_obj = request.scope.get("route")
+            route = str(getattr(route_obj, "path", "unmatched"))
+            app.state.metrics.observe_request(request.method, route, status, elapsed)
+            LOG.info(
+                "request method=%s route=%s status=%d ms=%.2f request_id=%s",
+                request.method,
+                route,
+                status,
+                elapsed * 1000,
+                request.headers.get("x-request-id", "-")[:64],
+            )
+
+    @app.get("/", include_in_schema=False)
+    async def landing() -> HTMLResponse:
+        return HTMLResponse(_static("landing.html"), headers=DASHBOARD_HEADERS)
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics_endpoint(request: Request) -> Response:
+        """Counts and timings for this process. Needs the operator credential or a signed-in operator."""
+        state = _state(request)
+        await _require_admin(request, state)
+        return Response(
+            request.app.state.metrics.render(), media_type="text/plain; version=0.0.4; charset=utf-8"
+        )
 
     @app.middleware("http")
     async def require_secrets(
@@ -568,8 +731,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: dict[str, Any] = {**quote_for(instrument, now).as_dict(), "request_id": request_id}
 
         ledger_started = perf_counter()
-        commit = asyncio.create_task(
-            record_usage(
+        if state.usage_queue is not None:
+            recording = state.usage_queue.publish(
+                ServedCall(
+                    request_id=request_id,
+                    org_id=org_id,
+                    key_id=parsed.key_id,
+                    admitted_at=now.isoformat(),
+                    period=period,
+                    route="GET /v1/quote",
+                    cost=1,
+                    unit_price_paise=unit_price,
+                    plan_version_id=plan_version_id,
+                    idempotency_key=idem,
+                )
+            )
+        else:
+            recording = record_usage(
                 state.sessions,
                 state.redis,
                 request_id=request_id,
@@ -583,7 +761,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 plan_version_id=plan_version_id,
                 idempotency_key=idem,
             )
-        )
+        commit = asyncio.create_task(recording)
         try:
             await asyncio.shield(commit)
         except IntegrityError as exc:
@@ -638,7 +816,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request, state: AppState, org_param: str | None
     ) -> tuple[str, Admission | None]:
         if request.headers.get("x-admin-token") is not None:
-            _require_admin(request, state)
+            await _require_admin(request, state)
             if not org_param:
                 raise ApiError(
                     422, "org_id_required", "Admin requests must name the organisation with org_id."
@@ -697,7 +875,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def stream_ticket(request: Request, org_id: str | None = None) -> dict[str, Any]:
         state = _state(request)
         if request.headers.get("x-admin-token") is not None:
-            _require_admin(request, state)
+            await _require_admin(request, state)
             if not org_id:
                 raise ApiError(
                     422, "org_id_required", "Admin requests must name the organisation with org_id."
@@ -723,7 +901,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/admin/orgs", status_code=201)
     async def admin_create_org(request: Request, body: OrgCreate) -> dict[str, Any]:
         state = _state(request)
-        actor = _require_admin(request, state)
+        actor = await _require_admin(request, state)
         async with state.sessions() as session:
             org = await create_org(
                 session,
@@ -745,7 +923,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/admin/orgs/{org_id}")
     async def admin_get_org(request: Request, org_id: str) -> dict[str, Any]:
         state = _state(request)
-        _require_admin(request, state)
+        await _require_admin(request, state)
         period = period_of(utcnow())
         async with state.sessions() as session:
             org = await get_org(session, org_id)
@@ -768,7 +946,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.put("/admin/orgs/{org_id}/plan")
     async def admin_change_plan(request: Request, org_id: str, body: PlanChange) -> dict[str, Any]:
         state = _state(request)
-        actor = _require_admin(request, state)
+        actor = await _require_admin(request, state)
         async with state.sessions() as session:
             version = await change_plan(
                 session,
@@ -789,7 +967,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/admin/orgs/{org_id}/unblock")
     async def admin_unblock(request: Request, org_id: str) -> dict[str, Any]:
         state = _state(request)
-        actor = _require_admin(request, state)
+        actor = await _require_admin(request, state)
         async with state.sessions() as session:
             await unblock_org(
                 session, state.redis, org_id=org_id, actor=actor, request_id=_request_id(request)
@@ -799,7 +977,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/admin/orgs/{org_id}/abuse")
     async def admin_abuse(request: Request, org_id: str) -> dict[str, Any]:
         state = _state(request)
-        _require_admin(request, state)
+        await _require_admin(request, state)
         async with state.sessions() as session:
             await get_org(session, org_id)
             rows = await session.execute(
@@ -826,7 +1004,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_create_key(request: Request, body: KeyCreate) -> dict[str, Any]:
         """Register a key. Creates the organisation first when org_name and plan are given."""
         state = _state(request)
-        actor = _require_admin(request, state)
+        actor = await _require_admin(request, state)
         request_id = _request_id(request)
         signing = state.secrets.signing_pepper()
         async with state.sessions() as session:
@@ -869,7 +1047,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/admin/keys")
     async def admin_list_keys(request: Request, org_id: str) -> dict[str, Any]:
         state = _state(request)
-        _require_admin(request, state)
+        await _require_admin(request, state)
         async with state.sessions() as session:
             rows = await session.execute(
                 select(ApiKey).where(ApiKey.org_id == org_id).order_by(ApiKey.created_at)
@@ -892,7 +1070,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/admin/keys/{key_id}/rotate", status_code=201)
     async def admin_rotate(request: Request, key_id: str) -> dict[str, Any]:
         state = _state(request)
-        actor = _require_admin(request, state)
+        actor = await _require_admin(request, state)
         signing = state.secrets.signing_pepper()
         async with state.sessions() as session:
             issued = await rotate_key(
@@ -915,7 +1093,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/admin/keys/{key_id}/revoke")
     async def admin_revoke(request: Request, key_id: str, body: RevokeBody | None = None) -> dict[str, Any]:
         state = _state(request)
-        actor = _require_admin(request, state)
+        actor = await _require_admin(request, state)
         scope = body.scope if body else "lineage"
         async with state.sessions() as session:
             revoked = await revoke_key(
@@ -951,7 +1129,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ApiKey.created_at >= since,
                 )
             )
-            if int(recent or 0) >= SELF_ROTATIONS_PER_LINEAGE_PER_HOUR:
+            limited = state.settings.dev_rotation_seconds == 0
+            if limited and int(recent or 0) >= SELF_ROTATIONS_PER_LINEAGE_PER_HOUR:
                 raise ApiError(
                     429,
                     "rotation_rate_limited",
@@ -976,6 +1155,335 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "old_key_retires_at": _iso(utcnow() + timedelta(seconds=state.settings.key_overlap_seconds)),
         }
 
+    # ------------------------------------------------------------ operator sign-in
+
+    @app.post("/admin/login")
+    async def admin_login(request: Request, body: LoginBody) -> JSONResponse:
+        """Sign an operator in. Five wrong passwords lock the email for 15 minutes."""
+        state = _state(request)
+        _require_dashboard_header(request)
+        email = _normalise_email(body.email)
+        failures_key = f"op:fail:{email}"
+        failures = int(await state.redis.get(failures_key) or 0)
+        if failures >= LOGIN_FAILURES_ALLOWED:
+            request.app.state.metrics.count_event("login_locked")
+            raise ApiError(
+                429,
+                "login_locked",
+                "Too many failed sign-ins. Try again later.",
+                headers={"Retry-After": str(LOGIN_LOCK_SECONDS)},
+                body={"retry_after_seconds": LOGIN_LOCK_SECONDS},
+            )
+        async with state.sessions() as session:
+            operator = await session.scalar(
+                select(Operator).where(Operator.email == email, Operator.disabled.is_(False))
+            )
+        # Always run one password check, so a missing account takes as long as a wrong password.
+        stored = operator.password_hash if operator is not None else DUMMY_PASSWORD_HASH
+        matched = verify_password(body.password, stored)
+        if operator is None or not matched:
+            request.app.state.metrics.count_event("login_failed")
+            await state.redis.incr(failures_key)
+            await state.redis.expire(failures_key, LOGIN_LOCK_SECONDS)
+            raise ApiError(401, "invalid_login", "The email or password is not right.")
+        await state.redis.delete(failures_key)
+        request.app.state.metrics.count_event("login_succeeded")
+        token = secrets.token_urlsafe(32)
+        await state.redis.set(_session_key(token), email, ex=SESSION_SECONDS)
+        response = JSONResponse({"email": email, "expires_in_seconds": SESSION_SECONDS})
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=SESSION_SECONDS,
+            httponly=True,
+            secure=state.settings.cookie_secure,
+            samesite="strict",
+            path="/",
+        )
+        return response
+
+    @app.post("/admin/logout")
+    async def admin_logout(request: Request) -> JSONResponse:
+        state = _state(request)
+        _require_dashboard_header(request)
+        token = request.cookies.get(SESSION_COOKIE, "")
+        if token:
+            await state.redis.delete(_session_key(token))
+        response = JSONResponse({"signed_out": True})
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
+
+    @app.get("/admin/session")
+    async def admin_session(request: Request) -> dict[str, Any]:
+        state = _state(request)
+        token = request.cookies.get(SESSION_COOKIE, "")
+        raw = await state.redis.get(_session_key(token)) if token else None
+        if raw is None:
+            raise ApiError(401, "not_signed_in", "Sign in to the dashboard.")
+        return {"email": _text(raw), "expires_in_seconds": SESSION_SECONDS}
+
+    @app.post("/admin/operators", status_code=201)
+    async def admin_create_operator(request: Request, body: OperatorCreate) -> dict[str, Any]:
+        """Create an operator who can sign in. Without a password, one is generated and shown once."""
+        state = _state(request)
+        actor = await _require_admin(request, state)
+        email = _normalise_email(body.email)
+        generated = body.password is None
+        password = body.password or secrets.token_urlsafe(18)
+        row = Operator(id=f"op_{secrets.token_hex(6)}", email=email, password_hash=hash_password(password))
+        async with state.sessions() as session:
+            session.add(row)
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                raise ApiError(
+                    409, "operator_exists", "An operator with this email already exists."
+                ) from None
+        result: dict[str, Any] = {"id": row.id, "email": email, "created_by": actor}
+        if generated:
+            result["password"] = password
+        return result
+
+    # ------------------------------------------------------------ developer accounts
+
+    async def _require_developer(request: Request, state: AppState, *, write: bool) -> tuple[str, str]:
+        """Return (developer id, organisation id) for the signed-in developer. Developers see nothing else."""
+        token = request.cookies.get(DEV_SESSION_COOKIE, "")
+        raw = await state.redis.get(_dev_session_key(token)) if token else None
+        if raw is None:
+            raise ApiError(401, "not_signed_in", "Sign in to your developer account.")
+        if write:
+            _require_dashboard_header(request)
+        developer_id = _text(raw)
+        async with state.sessions() as session:
+            row = await session.get(Developer, developer_id)
+            if row is None or row.disabled:
+                raise ApiError(401, "not_signed_in", "Sign in to your developer account.")
+            return row.id, row.org_id
+
+    async def _open_developer_session(
+        state: AppState, developer_id: str, email: str, org_id: str, status_code: int = 200
+    ) -> JSONResponse:
+        token = secrets.token_urlsafe(32)
+        await state.redis.set(_dev_session_key(token), developer_id, ex=SESSION_SECONDS)
+        body = {"email": email, "org_id": org_id, "expires_in_seconds": SESSION_SECONDS}
+        response = JSONResponse(body, status_code=status_code)
+        response.set_cookie(
+            DEV_SESSION_COOKIE,
+            token,
+            max_age=SESSION_SECONDS,
+            httponly=True,
+            secure=state.settings.cookie_secure,
+            samesite="strict",
+            path="/",
+        )
+        return response
+
+    @app.post("/dev/signup", status_code=201)
+    async def developer_signup(request: Request, body: DeveloperSignup) -> JSONResponse:
+        """Create an organisation on the free plan and a developer account that owns it."""
+        state = _state(request)
+        _require_dashboard_header(request)
+        email = _normalise_email(body.email)
+        async with state.sessions() as session:
+            taken = await session.scalar(select(Developer.id).where(Developer.email == email))
+            if taken is not None:
+                raise ApiError(
+                    409, "email_taken", "An account with this email already exists. Sign in instead."
+                )
+            org = await create_org(
+                session,
+                state.redis,
+                name=body.company.strip(),
+                plan_name="free",
+                actor=f"signup:{email}",
+                request_id=_request_id(request),
+            )
+            row = Developer(
+                id=f"dev_{secrets.token_hex(6)}",
+                email=email,
+                password_hash=hash_password(body.password),
+                org_id=org.id,
+            )
+            session.add(row)
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                raise ApiError(
+                    409, "email_taken", "An account with this email already exists. Sign in instead."
+                ) from None
+        request.app.state.metrics.count_event("developer_signup")
+        return await _open_developer_session(state, row.id, email, org.id, status_code=201)
+
+    @app.post("/dev/login")
+    async def developer_login(request: Request, body: DeveloperLogin) -> JSONResponse:
+        state = _state(request)
+        _require_dashboard_header(request)
+        email = _normalise_email(body.email)
+        failures_key = f"dev:fail:{email}"
+        failures = int(await state.redis.get(failures_key) or 0)
+        if failures >= LOGIN_FAILURES_ALLOWED:
+            request.app.state.metrics.count_event("developer_login_locked")
+            raise ApiError(
+                429,
+                "login_locked",
+                "Too many failed sign-ins. Try again later.",
+                headers={"Retry-After": str(LOGIN_LOCK_SECONDS)},
+                body={"retry_after_seconds": LOGIN_LOCK_SECONDS},
+            )
+        async with state.sessions() as session:
+            row = await session.scalar(
+                select(Developer).where(Developer.email == email, Developer.disabled.is_(False))
+            )
+        stored = row.password_hash if row is not None else DUMMY_PASSWORD_HASH
+        matched = verify_password(body.password, stored)
+        if row is None or not matched:
+            request.app.state.metrics.count_event("developer_login_failed")
+            await state.redis.incr(failures_key)
+            await state.redis.expire(failures_key, LOGIN_LOCK_SECONDS)
+            raise ApiError(401, "invalid_login", "The email or password is not right.")
+        await state.redis.delete(failures_key)
+        request.app.state.metrics.count_event("developer_login_succeeded")
+        return await _open_developer_session(state, row.id, email, row.org_id)
+
+    @app.post("/dev/logout")
+    async def developer_logout(request: Request) -> JSONResponse:
+        state = _state(request)
+        _require_dashboard_header(request)
+        token = request.cookies.get(DEV_SESSION_COOKIE, "")
+        if token:
+            await state.redis.delete(_dev_session_key(token))
+        response = JSONResponse({"signed_out": True})
+        response.delete_cookie(DEV_SESSION_COOKIE, path="/")
+        return response
+
+    @app.get("/dev/session")
+    async def developer_session(request: Request) -> dict[str, Any]:
+        state = _state(request)
+        developer_id, org_id = await _require_developer(request, state, write=False)
+        async with state.sessions() as session:
+            row = await session.get(Developer, developer_id)
+            org = await get_org(session, org_id)
+        return {"email": row.email if row else "", "org_id": org_id, "company": org.name}
+
+    @app.get("/dev/account")
+    async def developer_account(request: Request) -> dict[str, Any]:
+        """The developer's own organisation: plan, allowance used, amount, and every key with its expiry."""
+        state = _state(request)
+        _, org_id = await _require_developer(request, state, write=False)
+        now = utcnow()
+        period = period_of(now)
+        period_start, period_end = period_bounds(period)
+        async with state.sessions() as session:
+            org = await get_org(session, org_id)
+            version = await session.get(PlanVersion, org.plan_version_id)
+            if version is None:
+                raise not_found("The plan")
+            used, amount = await period_usage(session, org_id, period)
+            keys = list(
+                (
+                    await session.execute(
+                        select(ApiKey).where(ApiKey.org_id == org_id).order_by(ApiKey.created_at)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return {
+            "company": org.name,
+            "plan": {
+                "name": version.plan_name,
+                "monthly_quota": version.monthly_quota,
+                "price_per_call_paise": version.price_per_call_paise,
+                "rate_per_sec": version.rate_per_sec,
+            },
+            "usage": {
+                "used": used,
+                "remaining": max(0, version.monthly_quota - used),
+                "amount_paise": amount,
+                "currency": "INR",
+                "resets_at": _iso(period_end),
+                "period_start": _iso(period_start),
+            },
+            "keys": [_key_view(key, now) for key in keys],
+            "live_key_limit": MAX_LIVE_KEYS_PER_ORG,
+            "as_of": _iso(now),
+        }
+
+    @app.post("/dev/keys", status_code=201)
+    async def developer_create_key(request: Request, body: DeveloperKey) -> dict[str, Any]:
+        state = _state(request)
+        developer_id, org_id = await _require_developer(request, state, write=True)
+        if body.ttl_seconds not in ALLOWED_KEY_TTLS:
+            raise ApiError(422, "invalid_ttl", "Choose 60 minutes, 1 day, 30 days, or no expiry.")
+        async with state.sessions() as session:
+            issued = await create_key(
+                session,
+                state.redis,
+                state.secrets.signing_pepper(),
+                org_id=org_id,
+                label=body.label,
+                actor=f"developer:{developer_id}",
+                request_id=_request_id(request),
+                ttl_seconds=body.ttl_seconds,
+            )
+        return {
+            "key_id": issued.row.key_id,
+            "api_key": issued.secret.raw,
+            "label": issued.row.label,
+            "expires_at": _iso(issued.row.expires_at) if issued.row.expires_at else None,
+        }
+
+    @app.post("/dev/keys/{key_id}/revoke")
+    async def developer_revoke_key(request: Request, key_id: str) -> dict[str, Any]:
+        state = _state(request)
+        developer_id, org_id = await _require_developer(request, state, write=True)
+        async with state.sessions() as session:
+            key = await session.get(ApiKey, key_id)
+            if key is None or key.org_id != org_id:
+                raise not_found("The key")
+            await revoke_key(
+                session,
+                state.redis,
+                key_id=key_id,
+                scope="key",
+                actor=f"developer:{developer_id}",
+                request_id=_request_id(request),
+            )
+        return {"key_id": key_id, "action": "revoked"}
+
+    @app.post("/admin/developers", status_code=201)
+    async def admin_create_developer(request: Request, body: DeveloperCreate) -> dict[str, Any]:
+        """Create a developer account for an existing organisation.
+
+        Without a password, one is generated and shown once.
+        """
+        state = _state(request)
+        actor = await _require_admin(request, state)
+        email = _normalise_email(body.email)
+        generated = body.password is None
+        password = body.password or secrets.token_urlsafe(18)
+        async with state.sessions() as session:
+            await get_org(session, body.org_id)
+            row = Developer(
+                id=f"dev_{secrets.token_hex(6)}",
+                email=email,
+                password_hash=hash_password(password),
+                org_id=body.org_id,
+            )
+            session.add(row)
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                raise ApiError(409, "email_taken", "An account with this email already exists.") from None
+        result: dict[str, Any] = {"id": row.id, "email": email, "org_id": body.org_id, "created_by": actor}
+        if generated:
+            result["password"] = password
+        return result
+
     # ------------------------------------------------------------ operator dashboard
 
     @app.get("/admin/dashboard")
@@ -983,6 +1491,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(
             _static("dashboard.html"), media_type="text/html; charset=utf-8", headers=DASHBOARD_HEADERS
         )
+
+    @app.get("/dev")
+    async def developer_page() -> Response:
+        return Response(_static("dev.html"), media_type="text/html; charset=utf-8", headers=DASHBOARD_HEADERS)
+
+    @app.get("/dev/app.js")
+    async def developer_script() -> Response:
+        return Response(
+            _static("dev.js"), media_type="text/javascript; charset=utf-8", headers=DASHBOARD_HEADERS
+        )
+
+    @app.get("/admin/dashboard/app.css")
+    async def dashboard_stylesheet() -> Response:
+        return Response(_static("app.css"), media_type="text/css; charset=utf-8", headers=DASHBOARD_HEADERS)
 
     @app.get("/admin/dashboard/app.js")
     async def dashboard_script() -> Response:
@@ -993,7 +1515,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/admin/dashboard/summary")
     async def dashboard_summary(request: Request) -> dict[str, Any]:
         state = _state(request)
-        _require_admin(request, state)
+        await _require_admin(request, state)
         now = utcnow()
         period = period_of(now)
         soon = now + timedelta(minutes=60)
@@ -1041,17 +1563,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/admin/dashboard/customers")
     async def dashboard_customers(
-        request: Request, limit: int = Query(default=200, ge=1, le=500)
+        request: Request,
+        limit: int = Query(default=25, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=1000000),
+        search: str = Query(default="", max_length=80),
     ) -> dict[str, Any]:
+        """One page of customers, newest first, optionally filtered by name."""
         state = _state(request)
-        _require_admin(request, state)
+        await _require_admin(request, state)
         now = utcnow()
         period = period_of(now)
+        term = search.strip()
         async with state.sessions() as session:
+            matching = select(Organization)
+            if term:
+                matching = matching.where(Organization.name.ilike(f"%{_escape_like(term)}%", escape="\\"))
+            total = await session.scalar(select(func.count()).select_from(matching.subquery()))
             orgs = list(
                 (
                     await session.execute(
-                        select(Organization).order_by(Organization.created_at.desc()).limit(limit)
+                        matching.order_by(Organization.created_at.desc(), Organization.id)
+                        .offset(offset)
+                        .limit(limit)
                     )
                 )
                 .scalars()
@@ -1104,14 +1637,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "keys": [_key_view(key, now) for key in org_keys],
                 }
             )
-        return {"customers": customers, "as_of": _iso(now)}
+        return {
+            "customers": customers,
+            "total": int(total or 0),
+            "offset": offset,
+            "limit": limit,
+            "as_of": _iso(now),
+        }
 
     @app.post("/admin/keys/{key_id}/delete")
     async def admin_delete_key(request: Request, key_id: str, body: DeleteBody) -> dict[str, Any]:
         """Delete a key. With replace, the key keeps working for the overlap while the holder's client creates
         a new key itself. Without it, the key stops at once."""
         state = _state(request)
-        actor = _require_admin(request, state)
+        actor = await _require_admin(request, state)
         request_id = _request_id(request)
         async with state.sessions() as session:
             if body.replace:
