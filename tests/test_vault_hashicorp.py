@@ -20,7 +20,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from quotes_api.vault import VaultClient
+from quotes_api.vault import VaultClient, VaultError
 
 ROOT = Path(__file__).resolve().parents[1]
 ADDR = os.environ.get("QUOTES_TEST_HASHICORP_ADDR", "http://127.0.0.1:8200")
@@ -41,7 +41,14 @@ def test_the_service_database_user_can_do_what_the_service_does() -> None:
     async def issue() -> tuple[str, str, str, str]:
         client = VaultClient(ADDR)
         try:
-            info = await client.approle_login(values["VAULT_ROLE_ID"], values["VAULT_SECRET_ID"])
+            try:
+                info = await client.approle_login(values["VAULT_ROLE_ID"], values["VAULT_SECRET_ID"])
+            except VaultError as problem:
+                pytest.fail(
+                    f"Vault refused the login in {LOGIN_FILE} ({problem}). That login is out of date, "
+                    "usually because the Vault container was restarted. Run ./start-local.sh again: "
+                    "it configures Vault and writes a new login."
+                )
             client.set_token(info.token)
             assert await client.kv_read("kv", "quotes-api/pepper") is not None
             credential = await client.database_credential("quotes-api")

@@ -21,6 +21,7 @@ from typing import IO, Any
 import httpx
 import psycopg
 import pytest
+from redis import Redis
 
 from quotes_api.vault_stub import StubVault, serve
 
@@ -29,12 +30,26 @@ TEST_DB_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+psycopg://quotes:quotes@localhost:5432/quotes_test"
 )
 TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL", "redis://localhost:6379/1")
-VAULT_PORT = int(os.environ.get("QUOTES_TEST_STUB_VAULT_PORT", "18200"))
+
+
+def _free_ports(count: int) -> tuple[int, ...]:
+    """Ask the operating system for ports that are free right now, so nothing fixed can clash."""
+    probes = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)]
+    try:
+        for probe in probes:
+            probe.bind(("127.0.0.1", 0))
+        return tuple(int(probe.getsockname()[1]) for probe in probes)
+    finally:
+        for probe in probes:
+            probe.close()
+
+
+VAULT_PORT = int(os.environ.get("QUOTES_TEST_STUB_VAULT_PORT", str(_free_ports(1)[0])))
 VAULT_ADDR = f"http://127.0.0.1:{VAULT_PORT}"
 ADMIN_TOKEN = "test-admin-token"
 ADMIN_LABEL = "test-admin"
 TEST_CLOCK = "x-quotes-test-now-ms"
-INSTANCE_PORTS = (8101, 8102, 8103)
+INSTANCE_PORTS = _free_ports(3)
 PEPPER_ONE = "test-pepper-one-0123456789abcdef"
 PEPPER_TWO = "test-pepper-two-fedcba9876543210"
 
@@ -129,7 +144,11 @@ def _reset_database() -> None:
     with psycopg.connect(_pg_dsn(), autocommit=True) as conn:
         conn.execute("DROP SCHEMA public CASCADE")
         conn.execute("CREATE SCHEMA public")
-    subprocess.run(["redis-cli", "-u", TEST_REDIS_URL, "FLUSHDB"], check=True, capture_output=True)
+    client = Redis.from_url(TEST_REDIS_URL)
+    try:
+        client.flushdb()
+    finally:
+        client.close()
 
 
 def _start_vault_stub() -> StubVault:

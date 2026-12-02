@@ -209,7 +209,8 @@ def main() -> int:
         )
     log_path = ROOT / "demo" / "out" / "api.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    api_log = log_path.open("a", encoding="utf-8")
+    # Each start begins a fresh log: the previous run's lines are removed. Only this file is cleared.
+    api_log = log_path.open("w", encoding="utf-8")
     api = subprocess.Popen(
         [
             sys.executable,

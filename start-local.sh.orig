@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Start the whole local system with one command:
+#   PostgreSQL and Redis (Docker), RabbitMQ and HashiCorp Vault (their containers, if you created them),
+#   then the API and the demo company.
+#
+#   ./start-local.sh                  everything, using Vault when its container exists
+#   QUOTES_SECRETS=stub ./start-local.sh   use the built-in stub instead of Vault
+#
+# Ctrl+C stops the API and the PostgreSQL and Redis containers. RabbitMQ and Vault keep running.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+command -v docker >/dev/null 2>&1 || {
+  echo "error: Docker is not installed or not running." >&2
+  exit 1
+}
+PY="python3"
+if [ -x .venv/bin/python ]; then PY=".venv/bin/python"; fi # use the project's environment, which has the packages
+
+cleanup() {
+  echo
+  echo "== stopping the PostgreSQL and Redis containers"
+  docker compose -f docker-compose.dev.yml stop >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM HUP
+
+echo "== starting PostgreSQL and Redis"
+docker compose -f docker-compose.dev.yml up -d --wait
+
+echo "== starting RabbitMQ"
+if docker start rmq >/dev/null 2>&1; then
+  echo "   rabbitmq is running"
+else
+  echo "   no rabbitmq container: skipped (create it with: docker run -d --name rmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management)"
+fi
+
+if docker start vault >/dev/null 2>&1; then
+  echo "== configuring HashiCorp Vault"
+  docker network connect quotes-api_default vault >/dev/null 2>&1 || true # lets Vault reach PostgreSQL
+  export VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
+  # A development Vault makes a new root token each time its container starts, and the logs keep every start.
+  # The last "Root Token" line is the current one.
+  export VAULT_TOKEN="$(docker logs vault 2>&1 | grep 'Root Token' | tail -1 | awk '{print $3}' || true)"
+  status="$(curl -s -o /dev/null -w '%{http_code}' -H "X-Vault-Token: ${VAULT_TOKEN:-none}" "$VAULT_ADDR/v1/auth/token/lookup-self" || true)"
+  if [ "$status" != "200" ]; then
+    echo "error: Vault does not accept the root token from its logs (HTTP ${status:-none})." >&2
+    echo "       Recreate the Vault container with a fixed dev token, then run this script again:" >&2
+    echo "       docker rm -f vault && docker run -d --name vault --cap-add=IPC_LOCK -e VAULT_DEV_ROOT_TOKEN_ID=quotes-dev-root -p 8200:8200 hashicorp/vault" >&2
+    exit 1
+  fi
+  export DB_NAME="${DB_NAME:-quotes_demo}"
+  export DB_HOST="${DB_HOST:-quotes-api-postgres-1}"
+  "$PY" scripts/vault_bootstrap.py
+  export QUOTES_SECRETS=hashicorp
+else
+  echo "== no Vault container: using the built-in development stub"
+  export QUOTES_SECRETS="${QUOTES_SECRETS:-stub}"
+fi
+
+echo "== starting the service (Ctrl+C stops it)"
+"$PY" demo/start_demo.py
